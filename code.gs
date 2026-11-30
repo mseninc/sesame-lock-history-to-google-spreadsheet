@@ -86,9 +86,10 @@ function runDaily() {
   const postErrors = [];   // flush・メール送信の失敗
   let staleConfigured = false;
   let completed = false;
-  const alertSettings = getAlertSettings();
+  let alertSettings = { recipients: [], links: {} };
 
   try {
+    alertSettings = getAlertSettings();
     const sp = SpreadsheetApp.getActiveSpreadsheet();
 
     getLockNames().forEach((lockName) => {
