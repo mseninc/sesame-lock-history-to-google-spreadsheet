@@ -7,6 +7,10 @@
  *  - SESAME_識別名_DEVICE_ID: ロックのデバイス UUID
  *  - SESAME_識別名_API_KEY: ロックに対する API キー
  *  - BACKFILL_LOCK_NAME: 補完 (backfillDryRun / backfillExecute / resetBackfillProgress) の対象ロックの識別名
+ *  - SESAME_識別名_STALE_DAYS: 履歴の停滞を検知する日数 (正の整数。未設定のロックは検知しない)
+ *  - ALERT_EMAIL: 停滞の通知先メールアドレス (カンマ区切りで複数可。STALE_DAYS を設定したロックがある場合は必須)
+ *  - SPREADSHEET_URL: 通知メールに載せる記録先スプレッドシートの URL (任意)
+ *  - GAS_PROJECT_URL: 通知メールに載せるこの GAS プロジェクトの URL (任意)
  */
 
 /* =========================
@@ -30,6 +34,15 @@ const BACKFILL_BATCH_PAGES = 20;
 
 /** 補完の走査を打ち切る時間 (ms)。並べ替えのために GAS の 6 分制限まで余裕を残す */
 const BACKFILL_SCAN_TIME_LIMIT_MS = 4 * 60 * 1000;
+
+/** 1 日 (ms) */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** JST (UTC+9) のオフセット (ms) */
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** SESAME_識別名_STALE_DAYS として許容する値 (正の整数) */
+const STALE_DAYS_PATTERN = /^[1-9][0-9]*$/;
 
 /** スクリプトロックの取得待ち時間 (ms) */
 const LOCK_WAIT_MS = 10 * 1000;
@@ -66,7 +79,17 @@ const TYPE_MAP = {
 function runDaily() {
   const lock = acquireScriptLock();
   if (!lock) return;
+
+  const now = new Date();
+  const stales = [];       // 停滞と判定したロック
+  const configErrors = []; // 設定エラー (履歴の取得・追記は止めず、全ロックの処理後に例外として通知する)
+  const postErrors = [];   // flush・メール送信の失敗
+  let staleConfigured = false;
+  let completed = false;
+  let alertSettings = { recipients: [], links: {} };
+
   try {
+    alertSettings = getAlertSettings();
     const sp = SpreadsheetApp.getActiveSpreadsheet();
 
     getLockNames().forEach((lockName) => {
@@ -78,14 +101,53 @@ function runDaily() {
       console.log({ message: 'runDaily', lockName, newRows: newRows.length });
       ensureCapacity(sheet, newRows.length);
       appendRows(sheet, newRows.reverse());
+
+      const staleDays = parseStaleDays(getStaleDaysSetting(lockName));
+      if (staleDays.configured) staleConfigured = true;
+      if (staleDays.error) {
+        configErrors.push(`${lockName}: ${staleDays.error}`);
+        return;
+      }
+      if (staleDays.days === null) return;
+
+      const latest = findLatestTimestamp(readTimestamps(sheet), now);
+      const stale = evaluateStaleness(latest, now, staleDays.days);
+      console.log({ message: 'stale check', lockName, latest: latest && formatJst(latest), thresholdDays: staleDays.days, elapsedDays: stale ? stale.elapsedDays : null, stale: !!stale });
+      if (stale) stales.push({ lockName, latest, elapsedDays: stale.elapsedDays, thresholdDays: staleDays.days });
     });
+
+    completed = true;
   } finally {
+    // finally では例外を投げない (中断の原因となった元の例外を置き換えないため)
     try {
-      SpreadsheetApp.flush();
+      // 中断した場合も、それまでに STALE_DAYS を検出していれば ALERT_EMAIL 未設定をログに残す
+      if (staleConfigured && alertSettings.recipients.length === 0) {
+        configErrors.push('SESAME_<識別名>_STALE_DAYS が設定されていますが、ALERT_EMAIL が未設定のため停滞を通知できません。Script Properties の ALERT_EMAIL を設定してください');
+      }
+      try {
+        SpreadsheetApp.flush();
+      } catch (e) {
+        console.error({ message: 'flush に失敗しました', error: String(e) });
+        postErrors.push(`flush に失敗しました: ${e && e.message ? e.message : e}`);
+      }
+      if (stales.length > 0 && alertSettings.recipients.length > 0) {
+        try {
+          sendStaleAlert(alertSettings, stales, now);
+        } catch (e) {
+          console.error({ message: '停滞の通知メールの送信に失敗しました', error: String(e) });
+          postErrors.push(`停滞の通知メールの送信に失敗しました: ${e && e.message ? e.message : e}`);
+        }
+      }
+      if (!completed && configErrors.length > 0) {
+        console.error({ message: '処理が中断したため、設定エラーは例外にせずログに出力します', configErrors });
+      }
     } finally {
       lock.releaseLock();
     }
   }
+
+  const messages = configErrors.concat(postErrors);
+  if (messages.length > 0) throw new Error(messages.join('\n'));
 }
 
 function createDailyTrigger() {
@@ -261,6 +323,125 @@ function sortSheet(sheet) {
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return;
   sheet.getRange(2, 1, lastRow - 1, 4).sort({ column: 1, ascending: true });
+}
+
+/* =========================
+ * 停滞の検知
+ * ========================= */
+
+/**
+ * SESAME_識別名_STALE_DAYS の値を解釈する。
+ * - 未設定・空白のみ: { configured: false, days: null, error: null } (検知しない)
+ * - 正の整数: { configured: true, days: <数値>, error: null }
+ * - それ以外: { configured: true, days: null, error: <メッセージ> }
+ */
+function parseStaleDays(raw) {
+  const text = raw === null || raw === undefined ? '' : String(raw).trim();
+  if (text === '') return { configured: false, days: null, error: null };
+  if (!STALE_DAYS_PATTERN.test(text)) {
+    return { configured: true, days: null, error: `STALE_DAYS は正の整数で指定してください (設定値: ${text})` };
+  }
+  return { configured: true, days: Number(text), error: null };
+}
+
+/** ALERT_EMAIL (カンマ区切り) を、前後の空白と空要素を除いた配列にする */
+function parseAlertEmails(raw) {
+  if (raw === null || raw === undefined) return [];
+  return String(raw).split(',').map(v => v.trim()).filter(v => v);
+}
+
+/**
+ * A 列の値 (2 次元配列) から、最終記録時刻を返す。
+ * Date かつ有効 (Invalid Date でない) かつ now 以前の値の最大値。なければ null。
+ */
+function findLatestTimestamp(values, now) {
+  const nowMs = now.getTime();
+  let latest = null;
+  for (const row of values) {
+    const v = Array.isArray(row) ? row[0] : row;
+    if (Object.prototype.toString.call(v) !== '[object Date]') continue;
+    const ms = v.getTime();
+    if (isNaN(ms) || ms > nowMs) continue;
+    if (latest === null || ms > latest.getTime()) latest = v;
+  }
+  return latest;
+}
+
+/** 経過日数 (24 時間単位で切り捨て) が閾値を超えていれば { elapsedDays } を、そうでなければ null を返す */
+function evaluateStaleness(latest, now, thresholdDays) {
+  if (!latest) return null;
+  const elapsedDays = Math.floor((now.getTime() - latest.getTime()) / DAY_MS);
+  return elapsedDays > thresholdDays ? { elapsedDays } : null;
+}
+
+/** 日時を JST の yyyy-mm-dd hh:mm:ss にする (GAS 固有の API に依存しない) */
+function formatJst(date) {
+  const d = new Date(date.getTime() + JST_OFFSET_MS);
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())}`;
+}
+
+/** 通知メールの件名 */
+function buildStaleAlertSubject(stales) {
+  return `[セサミロック履歴] 履歴が停滞しています (${stales.map(s => s.lockName).join(', ')})`;
+}
+
+/** 通知メールの本文。links = { spreadsheetUrl, gasProjectUrl } (空・未設定の行は省く) */
+function buildStaleAlertBody(stales, now, links) {
+  const lines = ['設定した日数を超えて、履歴が記録されていないロックがあります。', ''];
+  stales.forEach((s) => {
+    lines.push(`■ ${s.lockName}`);
+    lines.push(`  最終記録: ${formatJst(s.latest)} (JST)`);
+    lines.push(`  経過日数: ${s.elapsedDays} 日（閾値: ${s.thresholdDays} 日）`);
+    lines.push('');
+  });
+  lines.push(
+    '確認してください:',
+    '- ロックと Wi-Fi モジュール（ハブ）の接続状態',
+    '- Sesame API の稼働状況',
+    '- 長期休暇などで実際に操作がなかった場合は、このメールは無視して構いません',
+    '',
+    '停滞が続く間は、日次処理の実行ごと（毎日）に送信されます。',
+    '',
+    `判定日時: ${formatJst(now)} (JST)`,
+  );
+  const l = links || {};
+  if (l.spreadsheetUrl) lines.push(`スプレッドシート: ${l.spreadsheetUrl}`);
+  if (l.gasProjectUrl) lines.push(`GAS プロジェクト: ${l.gasProjectUrl}`);
+  return lines.join('\n');
+}
+
+/** シートの 2 行目以降の A 列を返す (ヘッダーのみ・空のシートは空配列) */
+function readTimestamps(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return [];
+  return sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+}
+
+function getStaleDaysSetting(lockName) {
+  return PropertiesService.getScriptProperties().getProperty(`SESAME_${lockName}_STALE_DAYS`);
+}
+
+/** 通知先・リンクの設定を Script Properties から読み取る */
+function getAlertSettings() {
+  const props = PropertiesService.getScriptProperties();
+  const trimmed = (v) => (v === null || v === undefined ? '' : String(v).trim());
+  return {
+    recipients: parseAlertEmails(props.getProperty('ALERT_EMAIL')),
+    links: {
+      spreadsheetUrl: trimmed(props.getProperty('SPREADSHEET_URL')),
+      gasProjectUrl: trimmed(props.getProperty('GAS_PROJECT_URL')),
+    },
+  };
+}
+
+function sendStaleAlert(settings, stales, now) {
+  MailApp.sendEmail(
+    settings.recipients.join(','),
+    buildStaleAlertSubject(stales),
+    buildStaleAlertBody(stales, now, settings.links),
+  );
+  console.log({ message: '停滞の通知メールを送信しました', locks: stales.map(s => s.lockName) });
 }
 
 /* =========================
