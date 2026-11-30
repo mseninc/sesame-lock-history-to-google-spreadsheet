@@ -276,10 +276,17 @@ function backfillExecute() {
 function resetBackfillProgress() {
   const lockName = getBackfillLockName();
   assertKnownLock(lockName);
-  const props = PropertiesService.getScriptProperties();
-  props.deleteProperty(backfillProgressKey(false, lockName));
-  props.deleteProperty(backfillProgressKey(true, lockName));
-  console.log({ message: '補完の進捗を削除しました', lockName });
+  // 実行中の補完が進捗を保存した直後に削除してしまわないよう、補完と同じロックで排他する
+  const lock = acquireScriptLock();
+  if (!lock) return;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    props.deleteProperty(backfillProgressKey(false, lockName));
+    props.deleteProperty(backfillProgressKey(true, lockName));
+    console.log({ message: '補完の進捗を削除しました', lockName });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
@@ -302,7 +309,9 @@ function runBackfill(dryRun, lockName) {
   const props = PropertiesService.getScriptProperties();
   const config = getLockConfig(lockName);
   validateConfig(lockName, config);
-  const sheet = ensureSheet(SpreadsheetApp.getActiveSpreadsheet(), lockName);
+  // ドライランではシートを作成・変更しない（未作成なら空のキー集合として扱う）
+  const sp = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = dryRun ? sp.getSheetByName(lockName) : ensureSheet(sp, lockName);
   const progressKey = backfillProgressKey(dryRun, lockName);
 
   let progress = loadProgress(props, progressKey) || { phase: 'scan', nextPage: 0, newRows: 0, oldestFetched: null };
@@ -320,7 +329,7 @@ function runBackfill(dryRun, lockName) {
     console.log({ message: `続きから再開 (page=${progress.nextPage})`, lockName, dryRun });
   }
 
-  const keys = buildExistingKeySet(sheet);
+  const keys = sheet ? buildExistingKeySet(sheet) : new Set();
   const startedAt = Date.now();
   let page = progress.nextPage;
   let rows = [];
@@ -465,7 +474,11 @@ function summarizeItem(item) {
 
 function getLockNames() {
   const list = PropertiesService.getScriptProperties().getProperty('SESAME_NAME_LIST') || '';
-  return list.split(',').map(name => name.trim()).filter(name => name);
+  const names = list.split(',').map(name => name.trim()).filter(name => name);
+  if (names.length === 0) {
+    throw new Error('Script Properties の SESAME_NAME_LIST (ロックの識別名をカンマ区切りで指定) を設定してください');
+  }
+  return names;
 }
 
 function getLockConfig(lockName) {
