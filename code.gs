@@ -80,6 +80,7 @@ function runDaily() {
       appendRows(sheet, newRows.reverse());
     });
   } finally {
+    SpreadsheetApp.flush();
     lock.releaseLock();
   }
 }
@@ -186,7 +187,8 @@ function timeStampToMs(timeStamp) {
 }
 
 function historyToRow(item, decodedTag) {
-  const date = new Date(timeStampToMs(item.timeStamp));
+  const parsed = new Date(timeStampToMs(item.timeStamp));
+  const date = isNaN(parsed.getTime()) ? '' : parsed;
   const mapped = TYPE_MAP[item.type] || { description: String(item.type) };
   const rawStr = JSON.stringify(item);
   return [date, mapped.description, decodedTag, rawStr];
@@ -285,6 +287,7 @@ function resetBackfillProgress() {
     props.deleteProperty(backfillProgressKey(true, lockName));
     console.log({ message: '補完の進捗を削除しました', lockName });
   } finally {
+    SpreadsheetApp.flush();
     lock.releaseLock();
   }
 }
@@ -301,11 +304,13 @@ function backfillAll(dryRun = true, lockName) {
   try {
     runBackfill(dryRun, lockName);
   } finally {
+    SpreadsheetApp.flush();
     lock.releaseLock();
   }
 }
 
 function runBackfill(dryRun, lockName) {
+  const startedAt = Date.now();
   const props = PropertiesService.getScriptProperties();
   const config = getLockConfig(lockName);
   validateConfig(lockName, config);
@@ -326,11 +331,10 @@ function runBackfill(dryRun, lockName) {
   }
 
   if (progress.nextPage > 0) {
-    console.log({ message: `続きから再開 (page=${progress.nextPage})`, lockName, dryRun });
+    console.log({ message: `続きから再開（page=${progress.nextPage}）`, lockName, dryRun });
   }
 
   const keys = sheet ? buildExistingKeySet(sheet) : new Set();
-  const startedAt = Date.now();
   let page = progress.nextPage;
   let rows = [];
   let batchPages = 0;
@@ -354,7 +358,13 @@ function runBackfill(dryRun, lockName) {
     if (page >= MAX_PAGES_BACKFILL) { ended = 'maxPages'; break; }
     if (Date.now() - startedAt > BACKFILL_SCAN_TIME_LIMIT_MS) { ended = 'timeout'; break; }
 
-    const items = fetchHistoryPage(config.apiKey, config.deviceId, PAGE_LIMIT, page);
+    let items;
+    try {
+      items = fetchHistoryPage(config.apiKey, config.deviceId, PAGE_LIMIT, page);
+    } catch (e) {
+      console.error({ message: '履歴の取得に失敗したため中断しました。進捗 (直近のバッチまで) は保持されています。再実行してください', lockName, dryRun, page, error: String(e && e.message) });
+      throw e;
+    }
     if (!items.length) { ended = 'empty'; break; }
 
     for (const item of items) {
@@ -377,7 +387,7 @@ function runBackfill(dryRun, lockName) {
     lockName,
     dryRun,
     newRows: newRowsTotal,
-    oldestFetched: oldestMs === null ? null : new Date(oldestMs),
+    oldestFetched: oldestMs === null ? null : Utilities.formatDate(new Date(oldestMs), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss'),
     scannedUntilPage: page,
   };
 
@@ -386,7 +396,7 @@ function runBackfill(dryRun, lockName) {
     return;
   }
   if (ended === 'maxPages') {
-    console.warn({ message: '走査ページ数の上限に達しました。未完了です (進捗は保持)', MAX_PAGES_BACKFILL, ...summary });
+    console.warn({ message: '走査ページ数の上限に達しました。未完了です (進捗は保持)。MAX_PAGES_BACKFILL を引き上げて再実行してください', MAX_PAGES_BACKFILL, ...summary });
     return;
   }
 
