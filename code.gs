@@ -80,8 +80,11 @@ function runDaily() {
       appendRows(sheet, newRows.reverse());
     });
   } finally {
-    SpreadsheetApp.flush();
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -287,8 +290,11 @@ function resetBackfillProgress() {
     props.deleteProperty(backfillProgressKey(true, lockName));
     console.log({ message: '補完の進捗を削除しました', lockName });
   } finally {
-    SpreadsheetApp.flush();
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -304,8 +310,11 @@ function backfillAll(dryRun = true, lockName) {
   try {
     runBackfill(dryRun, lockName);
   } finally {
-    SpreadsheetApp.flush();
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
