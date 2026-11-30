@@ -115,13 +115,14 @@ function runDaily() {
       if (stale) stales.push({ lockName, latest, elapsedDays: stale.elapsedDays, thresholdDays: staleDays.days });
     });
 
-    if (staleConfigured && alertSettings.recipients.length === 0) {
-      configErrors.push('SESAME_<識別名>_STALE_DAYS が設定されていますが、ALERT_EMAIL が未設定のため停滞を通知できません。Script Properties の ALERT_EMAIL を設定してください');
-    }
     completed = true;
   } finally {
     // finally では例外を投げない (中断の原因となった元の例外を置き換えないため)
     try {
+      // 中断した場合も、それまでに STALE_DAYS を検出していれば ALERT_EMAIL 未設定をログに残す
+      if (staleConfigured && alertSettings.recipients.length === 0) {
+        configErrors.push('SESAME_<識別名>_STALE_DAYS が設定されていますが、ALERT_EMAIL が未設定のため停滞を通知できません。Script Properties の ALERT_EMAIL を設定してください');
+      }
       try {
         SpreadsheetApp.flush();
       } catch (e) {
