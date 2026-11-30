@@ -308,7 +308,7 @@ function backfillAll(dryRun = true, lockName) {
   const lock = acquireScriptLock();
   if (!lock) return;
   try {
-    runBackfill(dryRun, lockName);
+    runBackfill_(dryRun, lockName);
   } finally {
     try {
       SpreadsheetApp.flush();
@@ -318,7 +318,8 @@ function backfillAll(dryRun = true, lockName) {
   }
 }
 
-function runBackfill(dryRun, lockName) {
+/** 補完の本体。直接実行せず、backfillDryRun / backfillExecute から実行する（末尾の _ でエディタの関数一覧に表示されない） */
+function runBackfill_(dryRun, lockName) {
   const startedAt = Date.now();
   const props = PropertiesService.getScriptProperties();
   const config = getLockConfig(lockName);
